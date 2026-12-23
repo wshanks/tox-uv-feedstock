@@ -1,0 +1,88 @@
+# Opens an issue in this repository (a fork of the feedstock) for each new
+# autotick-bot version PR, listing the dependency changes the recipe needs.
+#
+# This file lives on a branch containing only this workflow and sync_deps.py,
+# set as the fork's default branch (scheduled workflows only run from there).
+name: Check bot PR dependencies
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  UPSTREAM: conda-forge/tox-uv-feedstock
+  BOT: regro-cf-autotick-bot
+  LABEL: dep-check
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Open issues for new bot version PRs
+        run: |
+          set -euo pipefail
+          feedstock="${UPSTREAM#*/}"
+
+          gh label create "$LABEL" --repo "$GITHUB_REPOSITORY" --force \
+            --color c5def5 --description "Dependency check for a bot version PR"
+
+          curl -sfL "https://raw.githubusercontent.com/$UPSTREAM/main/recipe/recipe.yaml" -o main.yaml
+          main_version=$(python3 -I sync_deps.py --recipe main.yaml --print-version)
+
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$LABEL" \
+            --state all --limit 1000 --json title --jq '.[].title')
+
+          gh pr list --repo "$UPSTREAM" --author "$BOT" --state open \
+            --json url,headRefName,headRepositoryOwner \
+            --jq '.[] | [.url, .headRefName, .headRepositoryOwner.login] | @tsv' > prs.tsv
+
+          while IFS=$'\t' read -r url ref owner; do
+            if ! curl -sfL "https://raw.githubusercontent.com/$owner/$feedstock/$ref/recipe/recipe.yaml" -o pr.yaml; then
+              echo "::warning::could not fetch recipe for $url"
+              continue
+            fi
+            version=$(python3 -I sync_deps.py --recipe pr.yaml --print-version)
+            if [ "$version" = "$main_version" ]; then
+              echo "$url: version $version already on main (migration PR?); skipping"
+              continue
+            fi
+
+            title="Dependency check: $feedstock $version"
+            if grep -Fq "$title" <<<"$existing"; then
+              echo "$url: issue already exists for $version"
+              continue
+            fi
+
+            if ! python3 -I sync_deps.py --recipe pr.yaml --output new.yaml --report report.md; then
+              echo "::error::sync_deps.py failed for $url"
+              continue
+            fi
+
+            {
+              echo "Bot PR: $url (branch \`$owner:$ref\`)"
+              echo
+              cat report.md
+              if ! cmp -s pr.yaml new.yaml; then
+                echo
+                echo "Apply from the feedstock root with \`git apply\`:"
+                echo
+                echo '```diff'
+                diff -u --label a/recipe/recipe.yaml --label b/recipe/recipe.yaml pr.yaml new.yaml || true
+                echo '```'
+              fi
+            } > body.md
+
+            if cmp -s pr.yaml new.yaml; then
+              title="$title (no changes)"
+            fi
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+              --label "$LABEL" --body-file body.md
+          done < prs.tsv
